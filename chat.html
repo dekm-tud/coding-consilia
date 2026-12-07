@@ -29,29 +29,25 @@
 </header>
 
 <main class="chat">
-  <p class="lead" style="font-size:1rem;margin:.6rem 0 .8rem">Ask a question in any language. A language model of your choice (Claude, OpenAI, Gemini or another compatible service) searches the portal and answers with references to the consilia. Every step is shown: what the model plans, which search it runs, what came back. It runs with your own API key, which stays in this browser, and usage is billed to your account with that provider.</p>
+  <p class="lead" style="font-size:1rem;margin:.6rem 0 .8rem">Ask a question in any language. A language model of your choice (Claude, OpenAI, Gemini, a local Ollama or another compatible service) searches the portal and answers with references to the consilia. Every step is shown: what the model plans, which search it runs, what came back. It runs with your own API key, which stays in this browser, and usage is billed to your account with that provider.</p>
   <p class="status" style="margin:0 0 .9rem;line-height:1.5">The consilia named in an answer are examples that the assistant found with its searches, and they are not a complete list of the consilia on a question. The steps under each answer show which searches were run. To go further, open a consilium and follow <i>Similar consilia</i>, which lists the consilia closest to it in content, or repeat the search on the <a href="search.html">Search</a> page, where the full-text search lists every consilium that contains a word in any of its forms.</p>
 
   <details class="panel" id="cfg-panel" open>
-    <summary>Language model endpoint</summary>
+    <summary><span class="llm-dot" id="cfg-dot" data-state="idle" aria-hidden="true"></span>Language model: <span id="cfg-summary"></span></summary>
     <div class="cfg" style="margin-top:.6rem">
-      <label>Preset
-        <select id="cfg-preset" class="field">
-          <option value="anthropic">Claude (Anthropic)</option>
-          <option value="openai">OpenAI</option>
-          <option value="gemini">Gemini (Google)</option>
-          <option value="custom">Other OpenAI-compatible endpoint</option>
-        </select></label>
-      <label>Base URL <input id="cfg-url" class="field" value="https://api.anthropic.com/v1" spellcheck="false"></label>
-      <label>API key <input id="cfg-key" class="field" type="password" placeholder="stays in this browser" autocomplete="off"></label>
-      <label>Chat model <input id="cfg-model" class="field" value="claude-sonnet-5-5" list="model-options" spellcheck="false"><datalist id="model-options"></datalist></label>
+      <label>Provider <select id="cfg-provider" class="field"></select></label>
+      <label id="cfg-endpoint-row">Base URL <input id="cfg-endpoint" class="field" list="cfg-endpoint-presets" placeholder="https://…/v1" spellcheck="false" autocomplete="off"><datalist id="cfg-endpoint-presets"></datalist></label>
+      <label>API key <span class="llm-key"><input id="cfg-key" class="field" type="password" autocomplete="off" spellcheck="false"><button class="btn" id="cfg-key-toggle" type="button">show</button></span></label>
+      <label>Chat model <select id="cfg-model-select" class="field"></select><input id="cfg-model" class="field hidden" placeholder="model ID" spellcheck="false" aria-label="Model ID"></label>
     </div>
     <div class="sr-row" style="margin-top:.6rem">
-      <button class="btn" id="cfg-save">Save in this browser</button>
-      <button class="btn" id="cfg-test">Test connection</button>
-      <span class="status" id="cfg-status"></span>
+      <button class="btn" id="cfg-test" type="button">Test connection</button>
+      <button class="btn" id="cfg-forget" type="button" title="Delete the key and the settings stored for this provider">Forget key</button>
+      <a id="cfg-key-link" class="status" target="_blank" rel="noopener">Get an API key</a>
     </div>
-    <p class="status" style="margin-top:.5rem" id="cfg-hint"></p>
+    <p class="status" style="margin-top:.5rem" id="cfg-status" role="status"></p>
+    <p class="status" style="margin-top:.3rem">The key is stored in this browser and sent only to the chosen provider. "Test connection" loads the models your key can use, and the model you select is tested at once.</p>
+    <p class="status" style="margin-top:.3rem" id="cfg-note"></p>
   </details>
 
   <details class="panel" id="sem-panel">
@@ -76,6 +72,7 @@
 
 <script src="assets/minisearch.min.js"></script>
 <script src="assets/vectors.js"></script>
+<script src="assets/llm-providers.js"></script>
 <script src="assets/chat-app.js"></script>
 </body>
 </html>

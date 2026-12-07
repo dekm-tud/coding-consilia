@@ -346,6 +346,9 @@ select.field.compact { padding-right: 1.5rem; }
 .cfg label { display: flex; flex-direction: column; gap: .2rem; color: var(--ink-3); }
 details.panel { border: 1px solid var(--line); border-radius: var(--r); padding: .5rem .8rem; background: var(--paper); font-size: .8rem; }
 details.panel summary { cursor: pointer; font-weight: 500; }
+.llm-dot { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; margin-right: .45rem; background: var(--line-2); }
+.llm-dot[data-state="ok"] { background: var(--ok); } .llm-dot[data-state="busy"], .llm-dot[data-state="choose"] { background: var(--warn); } .llm-dot[data-state="error"] { background: var(--accent); }
+.llm-key { display: flex; gap: .3rem; } .llm-key .field { flex: 1; }
 
 /* essays (introduction, author pages) */
 .text.essay { max-width: 70ch; }

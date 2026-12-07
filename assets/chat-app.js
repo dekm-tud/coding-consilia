@@ -1,22 +1,10 @@
 /* Ask: a tool-using assistant over the static edition data, driven by a chat API the reader pays for:
-   any OpenAI-compatible endpoint (OpenAI, Gemini's compatibility endpoint, a local vLLM) or
-   the Anthropic Messages API (Claude). The browser executes the tools; the model only decides which
-   to call. Key and endpoint live in localStorage. No server of this site is involved. */
+   Claude, OpenAI, Gemini, a local Ollama or any OpenAI-compatible endpoint (assets/llm-providers.js).
+   The browser executes the tools; the model only decides which to call. Key, endpoint and model live
+   in localStorage. No server of this site is involved. */
 const $ = id => document.getElementById(id);
-const KEY = 'consilia-chat-cfg';
-const PRESETS = {
-  anthropic: { kind: 'anthropic', url: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5',
-    hint: 'Anthropic API key from <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>. Billed to your account; the browser calls the API directly.' },
-  openai: { kind: 'openai', url: 'https://api.openai.com/v1', model: 'gpt-5-mini',
-    hint: 'OpenAI API key from <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">platform.openai.com</a>. Test connection lists the models your key can use.' },
-  gemini: { kind: 'openai', url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash',
-    hint: 'Google AI Studio key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com</a>, used through Gemini\'s OpenAI-compatible endpoint.' },
-  custom: { kind: 'openai', url: '', model: '', hint: 'Any OpenAI-compatible chat endpoint that accepts browser requests, for example a local vLLM server.' },
-};
-function preset() { return PRESETS[$('cfg-preset').value] || PRESETS.custom; }
-function showHint() { $('cfg-hint').innerHTML = preset().hint; }
 let site = null, consilia = {}, worker = null, seq = 0; const waiters = {};
-let messages = [], busy = false, toolsSupported = true, textsReady = null, aborter = null;
+let messages = [], busy = false, textsReady = null, aborter = null;
 /* semantic search: passage vectors of the chosen browser model (assets/vectors.js); the query model is
    downloaded only when the user clicks "Load model" */
 let vecModels = [], vecStore = null, vecTag = null, encoder = null;
@@ -44,36 +32,98 @@ async function semanticHits(rows) {
 const MAX_ROUNDS = 30;      // tool rounds per question before the model is asked to answer with what it has
 const NUDGE_ROUND = 8;      // after this many rounds the model is reminded to answer
 
-/* ── config ────────────────────────────────────────────────────────────── */
-function cfg() { return { kind: preset().kind, url: $('cfg-url').value.trim().replace(/\/$/, ''), key: $('cfg-key').value.trim(), model: $('cfg-model').value.trim() }; }
-function loadCfg() { try { const c = JSON.parse(localStorage.getItem(KEY) || '{}'); if (c.url) $('cfg-url').value = c.url; if (c.key) $('cfg-key').value = c.key; if (c.model) $('cfg-model').value = c.model; if (c.preset) $('cfg-preset').value = c.preset; } catch (e) {} showHint(); }
-$('cfg-save').addEventListener('click', () => { try { localStorage.setItem(KEY, JSON.stringify({ ...cfg(), preset: $('cfg-preset').value })); $('cfg-status').textContent = 'Saved.'; } catch (e) { $('cfg-status').textContent = 'Storage blocked; settings last for this page only.'; } });
-$('cfg-preset').addEventListener('change', e => { const p = PRESETS[e.target.value]; $('cfg-url').value = p.url; $('cfg-model').value = p.model; $('cfg-key').value = ''; $('model-options').innerHTML = ''; $('cfg-status').textContent = ''; showHint(); });
-function authHeaders(c) {
-  return c.kind === 'anthropic'
-    ? { 'x-api-key': c.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }
-    : { Authorization: 'Bearer ' + c.key };
+/* ── language model settings ───────────────────────────────────────────
+   Provider, key, endpoint, model and the loaded model list are stored per provider under
+   consilia-llm-<name>-<provider>. No model is chosen automatically: "Test connection" loads the
+   models the key can use, and selecting one tests exactly that model. */
+const OTHER = '__other__';
+const store = {
+  get(name, p = $('cfg-provider').value) { try { return localStorage.getItem(`consilia-llm-${name}-${p}`) || ''; } catch (e) { return ''; } },
+  set(name, value, p = $('cfg-provider').value) { try { if (value) localStorage.setItem(`consilia-llm-${name}-${p}`, value); else localStorage.removeItem(`consilia-llm-${name}-${p}`); } catch (e) {} },
+};
+const provider = () => LLM.PROVIDERS[$('cfg-provider').value];
+const currentModel = () => ($('cfg-model-select').value === OTHER ? $('cfg-model').value.trim() : $('cfg-model-select').value);
+function currentConfig() { const p = provider(); return { provider: $('cfg-provider').value, key: $('cfg-key').value.trim(), model: currentModel(), endpoint: LLM.normalizeEndpoint(p.editableEndpoint ? $('cfg-endpoint').value : p.endpoint) }; }
+let listed = false;      // the model list was loaded with the current key and endpoint in this session
+/* state: idle | busy | ok | choose | error */
+function setStatus(state, text) {
+  const st = $('cfg-status'), model = currentModel(), label = provider().label;
+  $('cfg-dot').dataset.state = state;
+  st.className = 'status' + ({ busy: ' busy', choose: ' busy', ok: ' ready', error: ' error' }[state] || '');
+  st.textContent = text || '';
+  $('cfg-summary').textContent = { ok: `${label} · ${model} · connected`, error: `${label} · connection failed`, busy: `${label} · testing…`, choose: `${label} · key works · choose a model`, idle: `${label}${model ? ' · ' + model : ''} · not tested` }[state];
 }
-$('cfg-test').addEventListener('click', async () => {
-  const c = cfg(); $('cfg-status').textContent = 'Testing…';
+/* fills the model dropdown from [{id, label}] and keeps a typed model ID reachable */
+function fillModels(models, selected) {
+  const sel = $('cfg-model-select'); sel.textContent = '';
+  if (!selected) sel.add(new Option(models.length ? 'choose a model…' : 'click "Test connection" to load the models', ''));
+  models.forEach(m => sel.add(new Option(m.label, m.id)));
+  if (selected && !models.some(m => m.id === selected)) sel.add(new Option(selected, selected));
+  sel.add(new Option('Other (type a model ID)…', OTHER));
+  sel.value = selected || ''; $('cfg-model').classList.add('hidden'); $('cfg-model').value = '';
+}
+function applyProvider() {
+  const p = provider(), key = $('cfg-key');
+  key.value = store.get('key'); key.placeholder = p.keyHint || 'API key'; key.type = 'password'; $('cfg-key-toggle').textContent = 'show';
+  $('cfg-key-link').classList.toggle('hidden', !p.keyUrl); if (p.keyUrl) $('cfg-key-link').href = p.keyUrl;
+  $('cfg-endpoint-row').classList.toggle('hidden', !p.editableEndpoint);
+  $('cfg-endpoint').value = store.get('endpoint') || p.endpoint;
+  $('cfg-note').textContent = p.note || '';
+  let cached = []; try { cached = JSON.parse(store.get('models') || '[]'); } catch (e) {}
+  fillModels(cached, store.get('model'));
+  listed = false; setStatus('idle', '');
+}
+async function runTest() {
+  const c = currentConfig(); $('cfg-test').disabled = true;
+  setStatus('busy', c.model ? `Testing ${c.model}…` : 'Loading the model list…');
   try {
-    const r = await fetch(c.url + '/models', { headers: authHeaders(c) });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json(); const ids = (j.data || []).map(m => m.id);
-    $('model-options').innerHTML = ids.map(i => `<option value="${esc(i)}">`).join('');
-    $('cfg-status').textContent = `OK: ${ids.length} models available.`; $('cfg-status').className = 'status ready';
-  } catch (e) { $('cfg-status').className = 'status error'; $('cfg-status').textContent = netError(e); }
-});
-function netError(e) {
-  if (e && e.name === 'AbortError') return 'Stopped.';
-  if (e instanceof TypeError) return 'The browser could not reach this endpoint. Causes: the provider does not allow browser requests (Anthropic, OpenAI and Gemini do), a content or tracking blocker stops the API host, a mistyped base URL, or a conversation that grew too large for the provider after many rounds (press New).';
-  return 'Error: ' + e.message;
+    const r = await LLM.testConnection(c); listed = true;
+    if (r.models.length) { store.set('models', JSON.stringify(r.models)); if ($('cfg-model-select').value !== OTHER) fillModels(r.models, r.model); }
+    const count = r.models.length ? `${r.models.length} models available.` : 'The endpoint offers no model list.';
+    if (r.tested) { setStatus('ok', `Connected. ${count} ${r.model} answered in ${(r.ms / 1000).toFixed(1)} s.`); $('cfg-panel').open = false; }
+    else { setStatus('choose', `Key and endpoint work. ${count} Choose a model, which is tested as soon as you select it.`); $('cfg-panel').open = true; $('cfg-model-select').focus(); }
+  } catch (err) { setStatus('error', err instanceof LLM.LlmError ? LLM.explainError(err, c) : 'Error: ' + (err.message || err)); $('cfg-panel').open = true; }
+  finally { $('cfg-test').disabled = false; }
 }
+(function initSettings() {
+  const sel = $('cfg-provider');
+  Object.entries(LLM.PROVIDERS).forEach(([id, p]) => sel.add(new Option(p.label, id)));
+  LLM.ENDPOINT_PRESETS.forEach(p => $('cfg-endpoint-presets').appendChild(new Option(p.label, p.url)));
+  let stored = ''; try { stored = localStorage.getItem('consilia-llm-provider') || ''; } catch (e) {}
+  try {      // settings of the earlier single-entry form: key and endpoint are carried over, the model is chosen anew
+    const old = JSON.parse(localStorage.getItem('consilia-chat-cfg') || 'null');
+    if (old) {
+      const id = { anthropic: 'anthropic', openai: 'openai', gemini: 'google' }[old.preset] || 'custom';
+      if (old.key && !store.get('key', id)) store.set('key', old.key, id);
+      if (id === 'custom' && old.url && !store.get('endpoint', id)) store.set('endpoint', LLM.normalizeEndpoint(old.url), id);
+      if (!stored) stored = id;
+      localStorage.removeItem('consilia-chat-cfg');
+    }
+  } catch (e) {}
+  sel.value = LLM.PROVIDERS[stored] ? stored : 'anthropic';
+  applyProvider();
+  sel.addEventListener('change', () => { try { localStorage.setItem('consilia-llm-provider', sel.value); } catch (e) {} applyProvider(); $('cfg-panel').open = true; });
+  $('cfg-key').addEventListener('input', () => { store.set('key', $('cfg-key').value.trim()); listed = false; setStatus('idle', ''); });
+  $('cfg-endpoint').addEventListener('change', () => {
+    $('cfg-endpoint').value = LLM.normalizeEndpoint($('cfg-endpoint').value); store.set('endpoint', $('cfg-endpoint').value);
+    store.set('models', ''); store.set('model', ''); fillModels([], ''); listed = false; setStatus('idle', '');     // another server, another model list
+  });
+  $('cfg-model-select').addEventListener('change', () => {      // choosing a model after the list was loaded tests it at once
+    const v = $('cfg-model-select').value; $('cfg-model').classList.toggle('hidden', v !== OTHER);
+    if (v === OTHER) { $('cfg-model').focus(); setStatus('idle', ''); return; }
+    store.set('model', v);
+    if (listed && v) runTest(); else setStatus('idle', '');
+  });
+  $('cfg-model').addEventListener('change', () => { const v = $('cfg-model').value.trim(); store.set('model', v); if (v) runTest(); else setStatus('idle', ''); });
+  $('cfg-key-toggle').addEventListener('click', () => { const show = $('cfg-key').type === 'password'; $('cfg-key').type = show ? 'text' : 'password'; $('cfg-key-toggle').textContent = show ? 'hide' : 'show'; });
+  $('cfg-forget').addEventListener('click', () => { ['key', 'model', 'endpoint', 'models'].forEach(n => store.set(n, '')); applyProvider(); setStatus('idle', 'The key and the settings stored for this provider were deleted from this browser.'); });
+  $('cfg-test').addEventListener('click', runTest);
+})();
 
 /* ── corpus tools ──────────────────────────────────────────────────────── */
 loadSiteData().then(s => {
   site = s; s.index.forEach(e => { e.summary = e.argument_short; consilia[e.id] = e; });
-  loadCfg(); initSemantic(s);
+  initSemantic(s);
   worker = new Worker('assets/search-worker.js');
   if (hasLemmas(s)) { loadLemmas(); worker.postMessage({ type: 'lemmas', url: '../site-data/lemmas.json' }); }
   worker.onmessage = e => { const m = e.data, w = waiters[m.seq]; if (w) { delete waiters[m.seq]; m.type === 'error' ? w.reject(new Error(m.message)) : w.resolve(m.results); } };
@@ -143,7 +193,7 @@ const TOOLS = {
   get_consilium: { description: 'Full record of one consilium by id: casus, argumentum, Latin text sections, the English translation if available, and its subject and body annotations.', parameters: { type: 'object', properties: { id: { type: 'string' }, with_translation: { type: 'boolean', default: true } }, required: ['id'] },
     run: async ({ id, with_translation = true }) => { const c = consilia[id]; if (!c) return { error: 'unknown id' }; await textsReady; const ann = annotationsFor(site, c.id); const out = { ...ref(c), casus: c.casus, argumentum: c.argument, text: c.body, keywords: c.keywords_final || [], subjects: ann.subjects.map(k => ({ id: k.id, label_en: k.en, central: k.central })), body_annotations: ann.body.map(u => ({ code: u.code, label_en: u.label_en, role: u.role, evidence_la: u.evidence_la })) }; try { const sh = await loadReferencesShard(site, c.volume); const sp = (sh && sh[c.id]) || []; const groups = { CIT_CIV: 'civil', CIT_CAN: 'canon', CIT_FEUD: 'feudal', CIT_OTHER: 'other' }; out.citations_as_printed = sp.filter(x => groups[x.l]).map(x => ({ corpus: groups[x.l], text: x.t, resolved: x.rk || null })); const cnt = {}; sp.forEach(x => { if (x.jk) cnt[x.jk] = (cnt[x.jk] || 0) + 1; }); out.jurists_cited = Object.entries(cnt).sort((a, b) => b[1] - a[1]).map(([k, n]) => ({ name: k, n })); } catch (e) {} if (with_translation) { try { const tr = await getShard('tr/en', c.volume); out.translation_en = tr[id] || null; } catch (e) { out.translation_en = null; } } return out; } },
 };
-function toolSpecs() { return Object.entries(TOOLS).map(([name, t]) => ({ type: 'function', function: { name, description: t.description, parameters: t.parameters } })); }
+function toolSpecs() { return Object.entries(TOOLS).map(([name, t]) => ({ name, description: t.description, parameters: t.parameters })); }
 const SYSTEM = `You are the research assistant of "Consilia", a digital edition of late-medieval legal opinions (Latin) by Baldus de Ubaldis (Consilia, Venice 1575, 5 volumes) and Panormitanus (Consilia, Venice 1571). Answer from the edition's data only, using the tools; never invent consilia, numbers or quotations. Two annotation layers exist besides the automatic keywords: a controlled subject scheme per consilium (list_subjects, consilia_by_subject) and a codebook on body and sexuality with Latin evidence quotes (list_body_codes, consilia_by_body_code); both are machine assignments, say so when you rely on them. A third layer indexes the cited works by title (list_references, consilia_by_reference; resolved by rule from the printed abbreviations, about half of all citations) and the jurists cited by name (list_jurists, consilia_by_jurist). search_semantic finds passages by meaning when the user has loaded the browser embedding model; similar_consilia finds neighbours of a consilium from stored vectors. Combine a semantic search with full-text searches for Latin terms. Search in Latin: search_fulltext finds all forms of a word by itself (dos also finds dotis, dotem), several words must all occur, synonyms are joined with OR (femina OR mulier) and a leading minus excludes a word. Its total is the complete number of matching consilia, whereas search_semantic and similar_consilia return only the nearest consilia; give totals only from search_fulltext or the annotation layers. For questions about how often words occur, how they compare or where in the prints they are frequent, use term_frequency and give the user its chart link as a markdown link. The consilia you name are examples from your searches: say so when a search found more than you discuss, and give the number. Read the full text of the most relevant consilia with get_consilium before summarising their content. Cite every consilium you mention as a markdown link with its print and number, e.g. [Baldus, vol. 4, cons. 62](index.html?id=consilium-baldo_cons_print_venice_1575_v4-62). Say when you rely on a machine translation or an automatic keyword. Answer in the language of the question. Be concise and precise.`;
 
 /* ── chat loop ─────────────────────────────────────────────────────────── */
@@ -186,57 +236,24 @@ function addMsg(who, text, isErr) {
   d.innerHTML = `<div class="who">${esc(who)}</div><div class="body${isErr ? ' error' : ''}">${who === 'assistant' ? md(text) : who === 'tool' ? text : `<p>${esc(text)}</p>`}</div>`;
   $('log').appendChild(d); d.scrollIntoView({ block: 'end' }); return d;
 }
-/* Anthropic Messages API: same conversation (kept in OpenAI shape) translated on the way out and back. */
-function toAnthropic(msgs) {
-  const out = []; let system = '';
-  for (const m of msgs) {
-    if (m.role === 'system') { system = m.content; continue; }
-    if (m.role === 'tool') {
-      const block = { type: 'tool_result', tool_use_id: m.tool_call_id, content: m.content };
-      const last = out[out.length - 1];
-      if (last && last.role === 'user' && Array.isArray(last.content) && last.content[0].type === 'tool_result') last.content.push(block);
-      else out.push({ role: 'user', content: [block] });
-      continue;
-    }
-    if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length) {
-      const content = [];
-      if (m.content) content.push({ type: 'text', text: m.content });
-      m.tool_calls.forEach(tc => { let input = {}; try { input = JSON.parse(tc.function.arguments || '{}'); } catch (e) {} content.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input }); });
-      out.push({ role: 'assistant', content }); continue;
-    }
-    out.push({ role: m.role, content: m.content || '' });
-  }
-  return { system, messages: out };
-}
-async function callAnthropic(c, msgs, useTools) {
-  const { system, messages: am } = toAnthropic(msgs);
-  const body = { model: c.model, max_tokens: 4096, temperature: 0.2, system, messages: am };
-  if (useTools) { body.tools = Object.entries(TOOLS).map(([name, t]) => ({ name, description: t.description, input_schema: t.parameters })); if (useTools === 'none') body.tool_choice = { type: 'none' }; }
-  const r = await fetch(c.url + '/messages', { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(c) }, body: JSON.stringify(body), signal: aborter && aborter.signal });
-  if (!r.ok) { const t = await r.text(); const err = new Error(`HTTP ${r.status}: ${t.slice(0, 300)}`); err.status = r.status; err.body = t; throw err; }
-  const j = await r.json();
-  const text = (j.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
-  const tool_calls = (j.content || []).filter(b => b.type === 'tool_use').map(b => ({ id: b.id, type: 'function', function: { name: b.name, arguments: JSON.stringify(b.input || {}) } }));
-  return tool_calls.length ? { role: 'assistant', content: text, tool_calls } : { role: 'assistant', content: text };
-}
-/* older tool results are shortened on the way out (the log keeps them): after many rounds the full
-   history would grow to megabytes, which some providers reject at the edge without CORS headers */
+/* Older tool results are shortened on the way out (the log keeps them): after many rounds the full
+   history would grow to megabytes, which some providers reject at the edge without CORS headers.
+   Not for Claude: its thinking blocks are bound to the unchanged history before them, and its context
+   window holds the full results, which are cached between rounds. */
 const KEEP_FULL_TOOL_RESULTS = 6, OLD_TOOL_RESULT_CHARS = 1500;
 function compactHistory(msgs) {
   const toolIdx = msgs.map((m, i) => m.role === 'tool' ? i : -1).filter(i => i >= 0);
   const cut = new Set(toolIdx.slice(0, Math.max(0, toolIdx.length - KEEP_FULL_TOOL_RESULTS)));
   return msgs.map((m, i) => cut.has(i) && m.content.length > OLD_TOOL_RESULT_CHARS ? { ...m, content: m.content.slice(0, OLD_TOOL_RESULT_CHARS) + ' …[earlier result shortened; call again if you need the details]' } : m);
 }
-async function callLLM(msgs, useTools) {
-  const c = cfg(); if (!c.url || !c.key || !c.model) throw new Error('Configure endpoint, key and model first.');
-  msgs = compactHistory(msgs);
-  if (c.kind === 'anthropic') return callAnthropic(c, msgs, useTools);
-  const body = { model: c.model, messages: msgs, temperature: 0.2 };
-  // final round: no tools at all (Gemini's OpenAI endpoint ignores tool_choice "none" and keeps calling tools)
-  if (useTools && useTools !== 'none') { body.tools = toolSpecs(); body.tool_choice = 'auto'; }
-  const r = await fetch(c.url + '/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(c) }, body: JSON.stringify(body), signal: aborter && aborter.signal });
-  if (!r.ok) { const t = await r.text(); const err = new Error(`HTTP ${r.status}: ${t.slice(0, 300)}`); err.status = r.status; err.body = t; throw err; }
-  return (await r.json()).choices[0].message;
+/* models without function calling get the tools described in the system prompt (text protocol) */
+const noTools = new Set();
+function toolKey(c) { return c.endpoint + '|' + c.model; }
+function textProtocol() { return noTools.has(toolKey(currentConfig())); }
+async function callLLM(msgs, mode) {        // mode: 'auto', or 'none' for the final answer
+  const c = { ...currentConfig(), signal: aborter && aborter.signal };
+  if (LLM.kindOf(c.provider) !== 'anthropic') msgs = compactHistory(msgs);
+  return LLM.chatTurn(msgs, c, noTools.has(toolKey(c)) ? { system: fallbackSystem() } : { system: SYSTEM, tools: toolSpecs(), toolMode: mode });
 }
 /* fallback for models without function calling: ask for a JSON tool call in the text */
 function fallbackSystem() { return SYSTEM + `\n\nTOOLS (no function-calling API available): to call a tool, answer ONLY with one JSON object {"tool": "<name>", "arguments": {...}} and nothing else; you will receive the result and can call again. Tools: ` + Object.entries(TOOLS).map(([n, t]) => `${n}${JSON.stringify(t.parameters.properties)}: ${t.description}`).join('\n'); }
@@ -256,9 +273,14 @@ function setProgress(el, text) { el.querySelector('.progress').textContent = tex
 $('form').addEventListener('submit', async e => {
   e.preventDefault(); if (busy) return;
   const q = $('q').value.trim(); if (!q) return;
+  const c0 = currentConfig();
+  if (!c0.endpoint || (!c0.key && !provider().keyOptional) || !c0.model) {     // nothing is sent before the settings are complete
+    $('cfg-panel').open = true;
+    setStatus('error', !c0.endpoint ? 'Enter the base URL of the endpoint first.' : !c0.key && !provider().keyOptional ? `Enter an API key for ${provider().label} first.` : 'Choose a model first. "Test connection" loads the models your key can use.');
+    return;
+  }
   $('q').value = ''; busy = true; $('send').disabled = true; $('stop').classList.remove('hidden'); aborter = new AbortController();
   addMsg('you', q);
-  if (!messages.length) messages.push({ role: 'system', content: toolsSupported ? SYSTEM : fallbackSystem() });
   messages.push({ role: 'user', content: q });
   const thinking = addMsg('assistant', '');
   thinking.querySelector('.body').innerHTML = '<p class="progress">Asking the model…</p>';
@@ -271,24 +293,28 @@ $('form').addEventListener('submit', async e => {
       if (last) messages.push({ role: 'user', content: 'Stop searching now and answer the question with the evidence gathered so far, citing the consilia you have read. Say what you could not verify.' });
       else if (round === NUDGE_ROUND || round === 2 * NUDGE_ROUND) messages.push({ role: 'user', content: `You have made ${nCalls} tool calls. Unless one more specific lookup is indispensable, answer the question now from what you have gathered, with citations.` });
       setProgress(thinking, `Round ${round + 1}, ${nCalls} tool call${nCalls === 1 ? '' : 's'}, ${elapsed()}: ${last ? 'asking for the final answer' : 'the model is deciding what to do next'}…`);
-      try { msg = await callLLM(messages, last ? (toolsSupported ? 'none' : false) : toolsSupported); }
+      try { msg = await callLLM(messages, last ? 'none' : 'auto'); }
       catch (err) {
-        if (toolsSupported && err.status === 400 && /tool/i.test(err.body || '')) { toolsSupported = false; messages[0] = { role: 'system', content: fallbackSystem() }; addMsg('system', 'This endpoint has no function calling; switching to the text protocol for tool calls.'); msg = await callLLM(messages, false); }
+        const c = currentConfig();       // a server or model without function calling answers 400 and names the tools
+        if (!textProtocol() && LLM.kindOf(c.provider) === 'openai' && err.kind === 'bad_request' && /tool|function/i.test(err.message)) { noTools.add(toolKey(c)); addMsg('system', 'This model has no function calling; switching to the text protocol for tool calls.'); msg = await callLLM(messages, 'auto'); }
         else throw err;
       }
+      const tp = textProtocol();
       const calls = last ? [] : (msg.tool_calls || []).map(tc => ({ id: tc.id, name: tc.function.name, args: tc.function.arguments }));
-      if (!calls.length && !toolsSupported && !last) { const fb = parseFallbackCall(msg.content || ''); if (fb) calls.push({ id: null, name: fb.tool, args: JSON.stringify(fb.arguments || {}) }); }
+      if (!calls.length && tp && !last) { const fb = parseFallbackCall(msg.content || ''); if (fb) calls.push({ id: null, name: fb.tool, args: JSON.stringify(fb.arguments || {}) }); }
       if (!calls.length) {
-        let text = msg.content || '';
-        if (!text.trim() && last && (msg.tool_calls || []).length) {   // the model still wanted tools: one more plain request without them
+        let final = msg;
+        if (!(msg.content || '').trim() && last && (msg.tool_calls || []).length) {   // the model still wanted tools: one more plain request without them
           messages.push({ role: 'user', content: 'No more tool calls are possible. Write the answer now as text.' });
-          try { const m2 = await callLLM(messages, 'none'); text = m2.content || ''; } catch (e) { text = ''; }
+          try { final = await callLLM(messages, 'none'); } catch (e) { final = { role: 'assistant', content: '' }; }
         }
-        messages.push({ role: 'assistant', content: text });
+        const text = final.content || '';
+        // the provider's own blocks (final._raw) stay in the history, unless they hold tool calls that got no result
+        messages.push((final.tool_calls || []).length ? { role: 'assistant', content: text || '(no answer)' } : { ...final, content: text || '(no answer)' });
         thinking.querySelector('.body').innerHTML = md(text || 'The model ended without a text answer. Try again with a more specific question, another model, or press New.') + `<p class="progress">${nCalls} tool call${nCalls === 1 ? '' : 's'} in ${round + 1} round${round ? 's' : ''}, ${elapsed()}.</p>`;
         break;
       }
-      messages.push(toolsSupported ? msg : { role: 'assistant', content: msg.content });
+      messages.push(tp ? { role: 'assistant', content: msg.content } : msg);
       // what the model said while deciding to call tools (its plan), shown muted
       if (msg.content && msg.content.trim() && !parseFallbackCall(msg.content)) { const note = addMsg('assistant', msg.content); note.classList.add('note'); thinking.remove(); $('log').appendChild(thinking); }
       for (const call of calls) {
@@ -305,12 +331,14 @@ $('form').addEventListener('submit', async e => {
         }
         addMsg('tool', `<details><summary><b>${esc(call.name)}</b>(${esc(argsText(args))}) <span class="res">${esc(resultSummary(call.name, args, result))}</span></summary><pre style="white-space:pre-wrap;font-size:.68rem;max-height:14rem;overflow:auto">${esc(txt.slice(0, 4000))}</pre></details>`);
         thinking.remove(); $('log').appendChild(thinking);
-        if (toolsSupported) messages.push({ role: 'tool', tool_call_id: call.id, content: txt.slice(0, 60000) });
+        if (!tp) messages.push({ role: 'tool', tool_call_id: call.id, content: txt.slice(0, 60000) });
         else messages.push({ role: 'user', content: `TOOL RESULT ${call.name}: ${txt.slice(0, 60000)}` });
       }
     }
   } catch (err) {
-    thinking.querySelector('.body').innerHTML = `<p class="error">${esc(netError(err))}</p><p class="progress">${nCalls} tool call${nCalls === 1 ? '' : 's'}, ${elapsed()}. The conversation so far is kept; ask again or press New.</p>`;
+    const c = currentConfig(), why = err instanceof LLM.LlmError ? LLM.explainError(err, c) : 'Error: ' + (err.message || err);
+    thinking.querySelector('.body').innerHTML = `<p class="error">${esc(why)}</p><p class="progress">${nCalls} tool call${nCalls === 1 ? '' : 's'}, ${elapsed()}. The conversation so far is kept; ask again or press New.</p>`;
+    if (['auth', 'network', 'not_found', 'config'].includes(err.kind)) { setStatus('error', why); $('cfg-panel').open = true; }
     // keep the message list consistent: drop a trailing user turn that got no answer
     if (messages.length && messages[messages.length - 1].role === 'user') messages.pop();
   }

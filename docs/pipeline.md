@@ -182,7 +182,7 @@ Sans 3, self-hosted). Permalinks and citations use the canonical address in `sit
 |---|---|---|
 | Reader `index.html` | `reader-app.js`, `viewer.js` | one print at a time: index, text with casus, argument, body and keywords, facsimile in Mirador 4 with the consilium's regions, permalink, citation, error report. Deep links `?id=`, `?vol=&n=`, `&q=` |
 | Search `search.html` | `search-app.js`, `search-worker.js`, `embed-worker.js` | full text (word forms and lemmas), semantic search (query embedded in the browser), similar passages, subjects and citations, with all state kept in the URL |
-| Ask `chat.html` | `chat-app.js` | an assistant driven by a chat API the reader provides (Anthropic, OpenAI, Gemini or any OpenAI-compatible endpoint), which calls search tools that run in the browser and answers with links to the consilia |
+| Ask `chat.html` | `chat-app.js`, `llm-providers.js` | an assistant driven by a chat API the reader provides (Anthropic, OpenAI, Gemini, a local Ollama or any OpenAI-compatible endpoint, with the model chosen from the list the key can use), which calls search tools that run in the browser and answers with links to the consilia |
 | `introduction.html`, `baldus.html`, `panormitanus.html` | `essay.js` | introduction to the genre and the authors, English and German |
 | `bibliography.html` | `bibliography.js` | the bibliography with search, subject filters and download (see [annotation.md](annotation.md#bibliography)) |
 | `about.html` | | method, status, citation, licences |
